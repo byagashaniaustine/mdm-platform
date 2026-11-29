@@ -70,12 +70,12 @@ export async function getSettings(enterpriseId: string): Promise<AutomationSetti
 }
 
 /** Per-device prior state, keyed by device_id. */
-async function loadPriorState(enterpriseId: string, deviceIds: string[]): Promise<Map<string, { desired_tier: string | null; applied_tier: string | null }>> {
+async function loadPriorState(enterpriseId: string, deviceIds: string[]): Promise<Map<string, { desired_tier: string | null; applied_tier: string | null; observed_state: string | null }>> {
   if (!deviceIds.length) return new Map();
-  const rows = await run<Array<{ device_id: string; desired_tier: string | null; applied_tier: string | null }>>(
-    db().from("device_tier_state").select("device_id, desired_tier, applied_tier").eq("enterprise_id", enterpriseId).in("device_id", deviceIds),
+  const rows = await run<Array<{ device_id: string; desired_tier: string | null; applied_tier: string | null; observed_state: string | null }>>(
+    db().from("device_tier_state").select("device_id, desired_tier, applied_tier, observed_state").eq("enterprise_id", enterpriseId).in("device_id", deviceIds),
   );
-  return new Map(rows.map((r) => [r.device_id, { desired_tier: r.desired_tier, applied_tier: r.applied_tier }]));
+  return new Map(rows.map((r) => [r.device_id, { desired_tier: r.desired_tier, applied_tier: r.applied_tier, observed_state: r.observed_state }]));
 }
 
 /** Resolve platform per device so we can pick android vs ios tier_groups rows. */
@@ -174,7 +174,8 @@ export async function reconcileBatch(
   for (const link of links) {
     const loan = loansById.get(link.fineract_loan_id);
     const platform = platforms.get(link.device_id) ?? null;
-    const prev = prior.get(link.device_id)?.desired_tier as Tier | null | undefined;
+    const priorRow = prior.get(link.device_id);
+    const prev = priorRow?.desired_tier as Tier | null | undefined;
     if (!loan) {
       decisions.push({
         deviceId: link.device_id, platform, loanId: link.fineract_loan_id, productId: link.product_id,
@@ -188,6 +189,17 @@ export async function reconcileBatch(
       todayISO,
     );
     const grp = platform ? tierGroups.get(`${to}:${platform}`) ?? null : null;
+
+    // Orphan guard: Zoho previously confirmed (via stampObserved on a dead job)
+    // that the device is in NO tier group, yet our mirror still believes it is
+    // in `to`. Zoho silently acks `group.add_devices` for such devices (seen on
+    // unreachable/unsupervised iOS endpoints) but never actually adds them, so
+    // every tick fires 4-7 wasted Zoho reads and logs apply_errors:1. Hold the
+    // decision until an operator intervenes (sweep / re-enroll / mark removed).
+    const observedNone = priorRow?.observed_state === "none";
+    const appliedMatches = priorRow?.applied_tier === to;
+    const orphanedInZoho = observedNone && appliedMatches;
+
     decisions.push({
       deviceId: link.device_id,
       platform,
@@ -199,7 +211,13 @@ export async function reconcileBatch(
       changed: (prev ?? null) !== to,
       intendedGroupId: grp?.groupId ?? null,
       intendedGroupName: grp?.name ?? null,
-      note: !platform ? "unknown_platform" : grp ? undefined : "tier_group_unmapped",
+      note: !platform
+        ? "unknown_platform"
+        : !grp
+          ? "tier_group_unmapped"
+          : orphanedInZoho
+            ? "orphaned_in_zoho"
+            : undefined,
     });
   }
 
@@ -222,21 +240,32 @@ export async function reconcileBatch(
     // apply.ts stamps applied_tier + current_group_id only on confirmed success.
     await upsertDesired(enterpriseId, decisions);
 
+    // Pull orphan-held decisions out of every apply path. Dry-run still logs
+    // them via automation_runs.decisions so operators see the hold.
+    const orphanHeld = decisions.filter((d) => d.note === "orphaned_in_zoho");
+    const liveDecisions = decisions.filter((d) => d.note !== "orphaned_in_zoho");
+    for (const d of orphanHeld) {
+      log("warn", "automation.orphaned_in_zoho", {
+        enterprise_id: enterpriseId, device_id: d.deviceId, loan_id: d.loanId, desired_tier: d.to,
+      });
+    }
+
     if (settings.dry_run) {
       // Dry-run never touches Zoho; keep the legacy applyBatch path so the
       // response surfaces per-decision outcomes with skipped='dry_run'.
-      applied = await applyBatch(enterpriseId, decisions, settings);
+      applied = await applyBatch(enterpriseId, liveDecisions, settings);
     } else if (opts.syncApply) {
       // Daily tick and manual admin "apply now" still want to run inline so
       // the caller can report real-time progress. Webhooks don't take this path.
-      applied = await applyBatch(enterpriseId, decisions, settings);
+      applied = await applyBatch(enterpriseId, liveDecisions, settings);
     } else {
       // Webhook path: enqueue the actionable decisions and return 202-shape
-      // data. Skipped decisions (no_platform / no_loan_id / no_mapping) aren't
-      // enqueued — nothing for the worker to do. same_tier is harder to tell
-      // without full apply.ts logic, so we enqueue them too; the worker will
-      // short-circuit on `same_tier` and complete the job cheaply.
-      const actionable = decisions.filter((d) => d.platform && d.loanId);
+      // data. Skipped decisions (no_platform / no_loan_id / no_mapping /
+      // orphaned_in_zoho) aren't enqueued — nothing for the worker to do.
+      // same_tier is harder to tell without full apply.ts logic, so we enqueue
+      // them too; the worker will short-circuit on `same_tier` and complete
+      // the job cheaply.
+      const actionable = liveDecisions.filter((d) => d.platform && d.loanId);
       if (actionable.length) {
         const inserted = await enqueueDecisions(enterpriseId, actionable, trigger);
         enqueued = inserted.map((r) => ({ jobId: r.id, deviceId: r.device_id, loanId: r.loan_id }));
