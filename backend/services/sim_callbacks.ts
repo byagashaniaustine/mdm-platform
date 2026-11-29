@@ -27,6 +27,7 @@ export interface SimCallbackPayload {
 const MAX_PER_TICK = 20;
 const BACKOFF_BASE_MS = 2_000;
 const BACKOFF_CAP_MS = 10 * 60 * 1000;
+const EXHAUSTED_PARKED_AT = "2099-01-01T00:00:00Z";
 
 function backoffMs(attempts: number): number {
   const jitter = Math.floor(Math.random() * 500);
@@ -105,10 +106,15 @@ export async function drainSimCallbacks(): Promise<{ delivered: number; failed: 
     } catch (e) {
       const nextAttempt = row.attempts + 1;
       const exhausted = nextAttempt >= row.max_attempts;
-      const next = exhausted ? null : new Date(Date.now() + backoffMs(nextAttempt)).toISOString();
+      // Exhausted rows get parked far in the future so the `next_attempt_at <= now`
+      // claim predicate stops picking them up. Without this, the drain kept
+      // re-trying "exhausted" rows every tick (seen in the wild at 1999 attempts).
+      const next = exhausted
+        ? EXHAUSTED_PARKED_AT
+        : new Date(Date.now() + backoffMs(nextAttempt)).toISOString();
       await run(db().from("sim_callbacks").update({
         attempts: nextAttempt,
-        next_attempt_at: next ?? new Date(Date.now() + BACKOFF_CAP_MS).toISOString(),
+        next_attempt_at: next,
         last_error: String(e).slice(0, 500),
         updated_at: new Date().toISOString(),
       }).eq("id", row.id));
