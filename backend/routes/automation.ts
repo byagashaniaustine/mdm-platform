@@ -276,8 +276,8 @@ export function automationRoutes() {
       run<{ desired_tier: string | null; applied_tier: string | null; updated_at: string }[]>(
         db().from("device_tier_state").select("desired_tier, applied_tier, updated_at").eq("enterprise_id", eid).not("desired_tier", "is", null),
       ),
-      run<{ rule_key: string; severity: string; title: string; created_at: string }[]>(
-        db().from("alerts").select("rule_key, severity, title, created_at").eq("enterprise_id", eid).like("rule_key", "automation.%").neq("status", "resolved").order("created_at", { ascending: false }).limit(20),
+      run<{ rule_key: string; severity: string; title: string; last_seen_at: string }[]>(
+        db().from("alerts").select("rule_key, severity, title, last_seen_at").eq("enterprise_id", eid).like("rule_key", "automation.%").neq("status", "resolved").order("last_seen_at", { ascending: false }).limit(20),
       ),
     ]);
 
@@ -301,7 +301,7 @@ export function automationRoutes() {
       events_dead_24h: deadEvents24h ?? 0,
       open_alerts: openAlerts.map((a) => ({
         rule_key: a.rule_key, severity: a.severity, title: a.title,
-        age_minutes: Math.round((now - Date.parse(a.created_at)) / 60_000),
+        age_minutes: Math.round((now - Date.parse(a.last_seen_at)) / 60_000),
       })),
     } });
   });
