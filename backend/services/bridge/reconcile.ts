@@ -5,7 +5,7 @@
 import { db, run, runMaybe } from "../../lib/db.ts";
 import { toAppError } from "../../lib/errors.ts";
 import { log } from "../../lib/log.ts";
-import { applyBatch, type ApplyBatchResult } from "./apply.ts";
+import { applyBatch, type ApplyBatchResult, fireOpsAlert } from "./apply.ts";
 import { enqueueDecisions } from "./apply_queue.ts";
 import { getLoan, type FineractLoanSummary } from "./fineract.ts";
 import { listActive, type LoanLink } from "./link.ts";
@@ -248,6 +248,14 @@ export async function reconcileBatch(
       log("warn", "automation.orphaned_in_zoho", {
         enterprise_id: enterpriseId, device_id: d.deviceId, loan_id: d.loanId, desired_tier: d.to,
       });
+      fireOpsAlert({
+        kind: "orphaned_in_zoho",
+        enterpriseId,
+        deviceId: d.deviceId,
+        tier: d.to,
+        targetGroupName: d.intendedGroupName ?? "<unmapped>",
+        details: `Zoho confirmed the device is in no tier group yet applied_tier was still "${d.to}". Automation held until an operator investigates (check enrollment / supervision in the Zoho console, then POST /api/automation/apply as admin).`,
+      }).catch(() => {});
     }
 
     if (settings.dry_run) {

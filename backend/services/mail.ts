@@ -279,6 +279,50 @@ Loan reference: ${loanId}
   };
 }
 
+/**
+ * Ops alert addressed to the engineering inbox when the bridge hits an apply
+ * error (APPLY_MOVE_NOT_VISIBLE, APPLY_VERIFY_UNREACHABLE, APPLY_DRIFT), a
+ * mirror/Zoho mismatch on the same_tier shortcut, or an orphan hold in
+ * reconcile. Deduped per device/day at the call site.
+ */
+export function opsAlertMail(opts: {
+  to: string;
+  kind: string;
+  enterpriseName: string;
+  enterpriseId: string;
+  deviceId: string;
+  deviceName: string | null;
+  zohoDeviceId: number | null;
+  platform: string | null;
+  tier: string;
+  targetGroupName: string;
+  details: string;
+}): Mail {
+  const { to, kind, enterpriseName, enterpriseId, deviceId, deviceName, zohoDeviceId, platform, tier, targetGroupName, details } = opts;
+  return {
+    to,
+    subject: `[bridge] ${kind} · ${deviceName ?? deviceId.slice(0, 8)} · ${tier}`,
+    text:
+`The loan-driven device bridge raised a ${kind} while trying to settle a device to its tier.
+
+Enterprise: ${enterpriseName} (${enterpriseId})
+Device:     ${deviceName ?? "<unnamed>"} (${deviceId})
+Zoho ID:    ${zohoDeviceId ?? "<not synced>"}
+Platform:   ${platform ?? "<unknown>"}
+Target tier → group: ${tier} → ${targetGroupName}
+
+What happened:
+${details}
+
+This is a once-per-day notice for this (device, kind). The bridge keeps
+working on other devices; this one is held or retried per its policy. To
+force a retry after fixing it in Zoho, call POST /api/automation/apply
+(admin) — that path bypasses the reconcile orphan guard.
+
+— Device Financing Console`,
+  };
+}
+
 export function inviteMail(opts: {
   to: string;
   link: string;

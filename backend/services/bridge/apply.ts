@@ -30,11 +30,14 @@ import { db, run, runMaybe } from "../../lib/db.ts";
 import { log } from "../../lib/log.ts";
 import * as zoho from "../../zoho/api.ts";
 import { submitOperation } from "../events.ts";
-import { paymentReminderMail, type ReminderTier, sendMail } from "../mail.ts";
+import { opsAlertMail, paymentReminderMail, type ReminderTier, sendMail } from "../mail.ts";
 import { syncGroupMembership } from "../sync.ts";
 import type { DeviceDecision } from "./reconcile.ts";
 import { loadPlan } from "./policy.ts";
 import type { Tier } from "./tiers.ts";
+
+/** Recipient for all bridge ops alerts (apply errors + mismatches). */
+const OPS_ALERT_TO = "austine@bsa.ai";
 
 export interface AutomationSettings {
   enterprise_id: string;
@@ -178,16 +181,50 @@ export async function applyOneDecision(
   const memberships = await run<{ group_id: string }[]>(
     db().from("group_devices").select("group_id").eq("device_id", d.deviceId).in("group_id", tierGroupRowIds),
   );
-  const alreadyInTarget = memberships.some((m) => m.group_id === tp.targetGroupRowId);
+  const alreadyInTargetMirror = memberships.some((m) => m.group_id === tp.targetGroupRowId);
   const toRemove = memberships.filter((m) => m.group_id !== tp.targetGroupRowId).map((m) => m.group_id);
 
-  if (alreadyInTarget && !toRemove.length) {
-    o.skipped = "same_tier";
-    await stampApplied(enterpriseId, d.deviceId, d.to, tp.targetGroupRowId, d.dpd);
-    return o;
+  // Fix D — same_tier shortcut used to trust the group_devices mirror. If
+  // Zoho's actual state had drifted (admin manually moved the device, or a
+  // prior add silently failed), we'd stamp applied_tier based on a lie. Now
+  // we live-check Zoho before committing. On Zoho read failure we fall back
+  // to the mirror (the old behavior) so a transient 5xx doesn't block apply.
+  if (alreadyInTargetMirror && !toRemove.length) {
+    const live = await queryZohoMemberships(enterpriseId, d.deviceId, [tp.targetGroupRowId]);
+    const liveTargetRead = !live.failed.has(tp.targetGroupRowId);
+    const liveInTarget = live.membership.get(tp.targetGroupRowId) === true;
+    if (!liveTargetRead || liveInTarget) {
+      o.skipped = "same_tier";
+      await stampApplied(enterpriseId, d.deviceId, d.to, tp.targetGroupRowId, d.dpd);
+      return o;
+    }
+    // Mirror says member, Zoho disagrees. Fall through to the normal add path,
+    // which will re-command the add with a fresh idempotency nonce (fix A) and
+    // verify. Record the mismatch so operators see the ghost state.
+    log("warn", "automation.same_tier_mirror_mismatch", {
+      enterprise_id: enterpriseId, device_id: d.deviceId, tier: d.to, target_group: tp.targetGroupName,
+    });
+    fireOpsAlert({
+      kind: "same_tier_mirror_mismatch",
+      enterpriseId,
+      deviceId: d.deviceId,
+      tier: d.to,
+      targetGroupName: tp.targetGroupName,
+      details: `Our DB mirror said the device was in "${tp.targetGroupName}" but a fresh Zoho read disagreed. Falling back to re-add.`,
+    }).catch(() => {});
   }
 
-  const key = `auto:${d.loanId}:${d.to}`;
+  const baseKey = `auto:${d.loanId}:${d.to}`;
+  // Fix A — per-attempt scope for group ops. The old scheme
+  // `auto:{loan}:{tier}:add` was reused by every attempt for the same
+  // (loan, tier) pair, so when a tier oscillated (e.g. locked → disbursed →
+  // locked again), the second attempt's add was blocked by idempotency and
+  // returned Zoho's cached {added:1} response without re-calling the API.
+  // The attempt nonce guarantees each call to Zoho is a fresh request;
+  // announcements / emails keep the stable `baseKey` so devices still get
+  // exactly one notification per tier transition, not one per retry.
+  const attemptNonce = crypto.randomUUID();
+  const attemptKey = `${baseKey}:${attemptNonce}`;
 
   // STEP C — Enqueue remove(s). The executor tolerates ZOHO_NOT_FOUND gracefully.
   for (const gid of toRemove) {
@@ -199,7 +236,7 @@ export async function applyOneDecision(
         groupId: gid,
         deviceId: d.deviceId,
         params: { device_id: d.deviceId },
-        idempotencyKey: `${key}:rm:${gid}`,
+        idempotencyKey: `${attemptKey}:rm:${gid}`,
       });
     } catch (e) {
       const err = e as { code?: string };
@@ -207,16 +244,19 @@ export async function applyOneDecision(
     }
   }
 
-  // STEP D — Enqueue add to target.
-  if (!alreadyInTarget) {
-    await submitOperation({
+  // STEP D — Enqueue add to target. Capture the event id so we can mark it
+  // state=failed if verify catches Zoho lying with {added:1} (fix B).
+  let addEventId: string | null = null;
+  if (!alreadyInTargetMirror) {
+    const submitted = await submitOperation({
       enterpriseId,
       category: "group",
       action: "group.add_devices",
       groupId: tp.targetGroupRowId,
       params: { device_ids: [d.deviceId] },
-      idempotencyKey: `${key}:add`,
+      idempotencyKey: `${attemptKey}:add`,
     });
+    addEventId = submitted.event.id;
   }
 
   // STEP E — Post-sync (fire-and-forget) so the mirror catches up for the UI
@@ -240,14 +280,41 @@ export async function applyOneDecision(
 
   if (failedTargetRead) {
     o.error = { code: "APPLY_VERIFY_UNREACHABLE", message: `Could not read "${tp.targetGroupName}" members from Zoho after add.` };
+    fireOpsAlert({
+      kind: o.error.code, enterpriseId, deviceId: d.deviceId, tier: d.to,
+      targetGroupName: tp.targetGroupName, details: o.error.message,
+    }).catch(() => {});
     return o;
   }
   if (!nowInTarget) {
     o.error = { code: "APPLY_MOVE_NOT_VISIBLE", message: `Zoho acked the add to "${tp.targetGroupName}" but Zoho still does not list the device as a member after ${VERIFY_DELAYS_MS.reduce((a, b) => a + b, 0) / 1000}s.` };
+    // Fix B — the add event is currently state=succeeded with the cached
+    // {added:1} lie. Flip it to state=failed so idempotency doesn't keep
+    // returning that lie on the next retry. Fresh attemptNonce (fix A)
+    // already protects future calls, but this also makes the backlog UI
+    // show the stuck add rather than a bogus success.
+    if (addEventId) {
+      await run(db().from("events").update({
+        state: "failed",
+        error_code: o.error.code,
+        error_message: o.error.message,
+        completed_at: new Date().toISOString(),
+      }).eq("id", addEventId)).catch((e) =>
+        log("warn", "automation.add_event_fail_stamp_failed", { enterprise_id: enterpriseId, event_id: addEventId, error: String(e) })
+      );
+    }
+    fireOpsAlert({
+      kind: o.error.code, enterpriseId, deviceId: d.deviceId, tier: d.to,
+      targetGroupName: tp.targetGroupName, details: o.error.message,
+    }).catch(() => {});
     return o;
   }
   if (stillStuckIn.length) {
     o.error = { code: "APPLY_DRIFT", message: `Device also still in: ${stillStuckIn.map((g) => groupNames.get(g) ?? g).join(", ")}` };
+    fireOpsAlert({
+      kind: o.error.code, enterpriseId, deviceId: d.deviceId, tier: d.to,
+      targetGroupName: tp.targetGroupName, details: o.error.message,
+    }).catch(() => {});
   }
 
   o.moved = true;
@@ -257,7 +324,9 @@ export async function applyOneDecision(
   // reminder email to the device's assigned user. Both share the tier filter
   // (only due_2d / overdue_2d / locked have an announcementRowId); released
   // sends only the email (settlement confirmation). Email is fire-and-forget —
-  // a Resend failure must not block the apply.
+  // a Resend failure must not block the apply. Uses `baseKey`, not the
+  // attempt-scoped key, so the device is notified exactly once per tier
+  // transition even if apply retries (fix A kept these intentionally stable).
   if (tp.announcementRowId) {
     await submitOperation({
       enterpriseId,
@@ -266,12 +335,12 @@ export async function applyOneDecision(
       announcementId: tp.announcementRowId,
       deviceId: d.deviceId,
       params: { group_ids: [], device_ids: [d.deviceId] },
-      idempotencyKey: `${key}:ann`,
+      idempotencyKey: `${baseKey}:ann`,
     });
     o.announcementSent = true;
   }
   if (REMINDER_TIERS.has(d.to)) {
-    fireReminderEmail(enterpriseId, d.deviceId, d.to as ReminderTier, d.dpd, d.loanId, key).catch((e) =>
+    fireReminderEmail(enterpriseId, d.deviceId, d.to as ReminderTier, d.dpd, d.loanId, baseKey).catch((e) =>
       log("warn", "automation.reminder_email_failed", { enterprise_id: enterpriseId, device_id: d.deviceId, tier: d.to, error: String(e) })
     );
   }
@@ -425,6 +494,74 @@ async function fireReminderEmail(
   }
 }
 
+/**
+ * Ops-alert email to the engineering inbox on apply errors / mismatches.
+ * Deduped per (enterprise, device, kind, UTC day) via events.idempotency_key —
+ * one email per device per failure-kind per day, so an overnight loop against
+ * a bad device sends one notice, not 144. Fire-and-forget: the caller never
+ * blocks on mail, and a send failure is logged but not raised.
+ */
+export interface OpsAlertInput {
+  kind: string;
+  enterpriseId: string;
+  deviceId: string;
+  tier: Tier;
+  targetGroupName: string;
+  details: string;
+}
+export async function fireOpsAlert(a: OpsAlertInput): Promise<void> {
+  const utcDay = new Date().toISOString().slice(0, 10);
+  const key = `opsalert:${a.kind}:${a.deviceId}:${utcDay}`;
+  // Claim the slot via the unique (enterprise_id, idempotency_key) index.
+  // If the insert conflicts, we've already alerted today — skip.
+  const inserted = await runMaybe<{ id: string }>(
+    db().from("events").insert({
+      enterprise_id: a.enterpriseId,
+      category: "announcement",
+      action: "ops_alert.email",
+      device_id: a.deviceId,
+      params: { kind: a.kind, tier: a.tier, target_group: a.targetGroupName, to: OPS_ALERT_TO },
+      idempotency_key: key,
+      state: "sent",
+    }).select("id").maybeSingle(),
+  );
+  if (!inserted) return;
+
+  // Minimal context so the recipient can jump to the device without more tooling.
+  const dev = await runMaybe<{ device_name: string | null; zoho_device_id: number | null; platform: string | null }>(
+    db().from("devices").select("device_name, zoho_device_id, platform").eq("id", a.deviceId).maybeSingle(),
+  );
+  const ent = await runMaybe<{ name: string | null }>(
+    db().from("enterprises").select("name").eq("id", a.enterpriseId).maybeSingle(),
+  );
+  try {
+    await sendMail(opsAlertMail({
+      to: OPS_ALERT_TO,
+      kind: a.kind,
+      enterpriseName: ent?.name ?? a.enterpriseId,
+      enterpriseId: a.enterpriseId,
+      deviceId: a.deviceId,
+      deviceName: dev?.device_name ?? null,
+      zohoDeviceId: dev?.zoho_device_id ?? null,
+      platform: dev?.platform ?? null,
+      tier: a.tier,
+      targetGroupName: a.targetGroupName,
+      details: a.details,
+    }));
+    await run(db().from("events").update({
+      state: "succeeded",
+      completed_at: new Date().toISOString(),
+    }).eq("id", inserted.id));
+  } catch (e) {
+    const err = e as { message?: string };
+    await run(db().from("events").update({
+      state: "failed",
+      error_message: (err.message ?? String(e)).slice(0, 500),
+      completed_at: new Date().toISOString(),
+    }).eq("id", inserted.id)).catch(() => {});
+  }
+}
+
 /** Upsert device_tier_state.applied_tier + current_group_id after verified move. */
 async function stampApplied(enterpriseId: string, deviceId: string, tier: Tier, groupRowId: string, dpd: number): Promise<void> {
   const nowIso = new Date().toISOString();
@@ -523,7 +660,14 @@ export async function stampObserved(enterpriseId: string, deviceId: string): Pro
   const observed_state = unknown ? "unknown" : (observedTier ?? (multiple ? "drift" : "none"));
   const last_error = unknown ? "Zoho group-members read failed on terminal re-check" : (multiple ? `In multiple tier groups: ${observedGroups.join(", ")}` : null);
 
-  await run(db().from("device_tier_state").upsert({
+  // Fix C — if Zoho confirms the device is in no tier group, clear
+  // applied_tier too. Leaving a stale applied_tier here is what fooled
+  // reconcile into thinking the device was already where it should be, so
+  // it never queued a fresh add. unknown/drift/single-tier paths keep the
+  // old applied_tier (we don't KNOW it's wrong — we read it back correctly
+  // or couldn't read). The `observed_state='none'` path is the only one
+  // that is a confirmed negative.
+  const payload: Record<string, unknown> = {
     enterprise_id: enterpriseId,
     device_id: deviceId,
     observed_state,
@@ -531,5 +675,9 @@ export async function stampObserved(enterpriseId: string, deviceId: string): Pro
     last_error,
     current_group_id: observedGroups[0] ?? null,
     updated_at: nowIso,
-  }, { onConflict: "enterprise_id,device_id" }));
+  };
+  if (observed_state === "none") {
+    payload.applied_tier = null;
+  }
+  await run(db().from("device_tier_state").upsert(payload, { onConflict: "enterprise_id,device_id" }));
 }
