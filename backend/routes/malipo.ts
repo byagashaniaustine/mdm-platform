@@ -21,6 +21,7 @@ import { Hono } from "hono";
 import { getConfig } from "../config.ts";
 import { db, run, runMaybe } from "../lib/db.ts";
 import { log } from "../lib/log.ts";
+import { paymentReceivedMail, sendMail } from "../services/mail.ts";
 import { reconcileLoan } from "../services/malipo_sync.ts";
 import { verifyWebhookSignature } from "../services/malipo.ts";
 
@@ -217,6 +218,15 @@ export async function handleMalipoWebhook(c: any) {
         loan_id: loanId, malipo_ref: evt.reference, error: String(e).slice(0, 200),
       });
     }
+
+    // Fire a payment-received notification to the borrower. Runs independently
+    // of tier automation — orphan-held devices still get the confirmation.
+    // Dedup via the same dedupeKey (body-hash) so a webhook re-delivery sends
+    // one email, not two. Fire-and-forget: mail failure must not block the
+    // webhook acknowledgment.
+    fireBorrowerPaymentEmail(enterpriseId!, loanId, evt, dedupeKey).catch((e) =>
+      log("warn", "malipo.payment_email_failed", { loan_id: loanId, error: String(e).slice(0, 200) })
+    );
   }
 
   log("info", "malipo.webhook_processed", {
@@ -234,4 +244,92 @@ export function malipoWebhookRoutes() {
   const r = new Hono();
   r.post("/hooks", handleMalipoWebhook);
   return r;
+}
+
+/**
+ * Borrower-facing "we received your payment" email. Fires from the webhook
+ * handler on confirmed payments. Resolves the recipient the same way the
+ * reminder flow does: prefer loan_links.client_email, fall back to the
+ * assigned mdm_user on the device. Deduped via a dedicated idempotency key
+ * (dedupeKey + ":email") on the events table so webhook retries or two
+ * different services firing the same path can't double-send.
+ */
+async function fireBorrowerPaymentEmail(
+  enterpriseId: string,
+  loanId: string,
+  evt: MalipoWebhookEvent,
+  dedupeKey: string,
+): Promise<void> {
+  const emailKey = `${dedupeKey}:email`;
+  const existing = await runMaybe<{ id: string }>(
+    db().from("events").select("id").eq("enterprise_id", enterpriseId).eq("idempotency_key", emailKey).maybeSingle(),
+  );
+  if (existing) return;
+
+  const link = await runMaybe<{ client_email: string | null; client_name: string | null; device_id: string }>(
+    db().from("loan_links").select("client_email, client_name, device_id")
+      .eq("enterprise_id", enterpriseId).eq("fineract_loan_id", loanId).eq("status", "active").maybeSingle(),
+  );
+  let toEmail = link?.client_email ?? null;
+  let toName = link?.client_name ?? null;
+  if (!toEmail && link?.device_id) {
+    const dev = await runMaybe<{ assigned_user_id: string | null }>(
+      db().from("devices").select("assigned_user_id").eq("id", link.device_id).eq("enterprise_id", enterpriseId).maybeSingle(),
+    );
+    if (dev?.assigned_user_id) {
+      const user = await runMaybe<{ email: string | null; user_name: string | null }>(
+        db().from("mdm_users").select("email, user_name").eq("id", dev.assigned_user_id).maybeSingle(),
+      );
+      toEmail = user?.email ?? null;
+      toName = user?.user_name ?? null;
+    }
+  }
+  if (!toEmail) {
+    log("info", "malipo.payment_email_no_recipient", { enterprise_id: enterpriseId, loan_id: loanId });
+    return;
+  }
+  const enterprise = await runMaybe<{ name: string | null }>(
+    db().from("enterprises").select("name").eq("id", enterpriseId).maybeSingle(),
+  );
+
+  // Claim the slot — unique (enterprise_id, idempotency_key) index makes a
+  // concurrent fire fail here and skip.
+  const inserted = await runMaybe<{ id: string }>(
+    db().from("events").insert({
+      enterprise_id: enterpriseId,
+      category: "announcement",
+      action: "payment_received.email",
+      device_id: link?.device_id ?? null,
+      params: { to: toEmail, loan_id: loanId, amount: evt.amount, reference: evt.reference, status: evt.status },
+      idempotency_key: emailKey,
+      state: "sent",
+    }).select("id").maybeSingle(),
+  );
+  if (!inserted) return;
+
+  try {
+    await sendMail(paymentReceivedMail({
+      to: toEmail,
+      userName: toName,
+      enterpriseName: enterprise?.name ?? "Your lender",
+      loanId,
+      amount: Number.isFinite(evt.amount) ? evt.amount : null,
+      currency: "TZS",
+      reference: evt.reference,
+      status: evt.status,
+      paidAt: new Date().toISOString(),
+    }));
+    await run(db().from("events").update({
+      state: "succeeded",
+      completed_at: new Date().toISOString(),
+    }).eq("id", inserted.id));
+  } catch (e) {
+    const err = e as { message?: string };
+    await run(db().from("events").update({
+      state: "failed",
+      error_message: (err.message ?? String(e)).slice(0, 500),
+      completed_at: new Date().toISOString(),
+    }).eq("id", inserted.id)).catch(() => {});
+    throw e;
+  }
 }

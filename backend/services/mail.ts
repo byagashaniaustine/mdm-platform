@@ -280,6 +280,48 @@ Loan reference: ${loanId}
 }
 
 /**
+ * Payment-received confirmation to the borrower when Malipopay reports a
+ * SUCCESSFUL / PAID / PARTIAL collection against their loan. Fired from the
+ * webhook handler so it runs independently of tier automation — orphan-held
+ * devices still get payment confirmations. Dedup at the call site via the
+ * webhook dedupeKey.
+ */
+export function paymentReceivedMail(opts: {
+  to: string;
+  userName: string | null;
+  enterpriseName: string;
+  loanId: string;
+  amount: number | null;
+  currency: string;
+  reference: string | null;
+  status: string | null;
+  paidAt: string;
+}): Mail {
+  const { to, userName, enterpriseName, loanId, amount, currency, reference, status, paidAt } = opts;
+  const amountLine = amount != null
+    ? `${currency} ${amount.toLocaleString(undefined, { minimumFractionDigits: 0, maximumFractionDigits: 2 })}`
+    : "payment";
+  const refLine = reference ? `\nMalipopay reference: ${reference}` : "";
+  const isPartial = (status ?? "").toUpperCase() === "PARTIAL";
+  return {
+    to,
+    subject: `Payment received · Loan ${loanId}`,
+    text:
+`Hello ${userName ?? "there"},
+
+We've received your ${amountLine}${isPartial ? " (partial)" : ""} toward loan ${loanId} on ${new Date(paidAt).toUTCString()}.${refLine}
+
+${isPartial
+  ? "Your balance has been reduced. The remaining amount is still due by your next scheduled date — once it's fully paid, your device restrictions clear automatically."
+  : "Your account will reflect the update shortly. If your device was under payment-only mode, it will unlock automatically within a few minutes."}
+
+If you didn't make this payment, reply to this email immediately.
+
+— ${enterpriseName}`,
+  };
+}
+
+/**
  * Ops alert addressed to the engineering inbox when the bridge hits an apply
  * error (APPLY_MOVE_NOT_VISIBLE, APPLY_VERIFY_UNREACHABLE, APPLY_DRIFT), a
  * mirror/Zoho mismatch on the same_tier shortcut, or an orphan hold in
