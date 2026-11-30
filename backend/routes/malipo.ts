@@ -248,24 +248,18 @@ export function malipoWebhookRoutes() {
 
 /**
  * Borrower-facing "we received your payment" email. Fires from the webhook
- * handler on confirmed payments. Resolves the recipient the same way the
- * reminder flow does: prefer loan_links.client_email, fall back to the
- * assigned mdm_user on the device. Deduped via a dedicated idempotency key
- * (dedupeKey + ":email") on the events table so webhook retries or two
- * different services firing the same path can't double-send.
+ * handler on confirmed payments. Log-only — no events row, no backlog entry
+ * (product decision 2026-11-30: keep the Activity tab clean). Resolves the
+ * recipient the same way as the reminder flow: prefer loan_links.client_email,
+ * fall back to the assigned mdm_user. Tradeoff: no automatic retry or dedup
+ * against a Malipopay webhook re-delivery.
  */
 async function fireBorrowerPaymentEmail(
   enterpriseId: string,
   loanId: string,
   evt: MalipoWebhookEvent,
-  dedupeKey: string,
+  _dedupeKey: string,
 ): Promise<void> {
-  const emailKey = `${dedupeKey}:email`;
-  const existing = await runMaybe<{ id: string }>(
-    db().from("events").select("id").eq("enterprise_id", enterpriseId).eq("idempotency_key", emailKey).maybeSingle(),
-  );
-  if (existing) return;
-
   const link = await runMaybe<{ client_email: string | null; client_name: string | null; device_id: string }>(
     db().from("loan_links").select("client_email, client_name, device_id")
       .eq("enterprise_id", enterpriseId).eq("fineract_loan_id", loanId).eq("status", "active").maybeSingle(),
@@ -285,27 +279,12 @@ async function fireBorrowerPaymentEmail(
     }
   }
   if (!toEmail) {
-    log("info", "malipo.payment_email_no_recipient", { enterprise_id: enterpriseId, loan_id: loanId });
+    log("info", "malipo.payment_email_would_have_sent_no_recipient", { enterprise_id: enterpriseId, loan_id: loanId });
     return;
   }
   const enterprise = await runMaybe<{ name: string | null }>(
     db().from("enterprises").select("name").eq("id", enterpriseId).maybeSingle(),
   );
-
-  // Claim the slot — unique (enterprise_id, idempotency_key) index makes a
-  // concurrent fire fail here and skip.
-  const inserted = await runMaybe<{ id: string }>(
-    db().from("events").insert({
-      enterprise_id: enterpriseId,
-      category: "announcement",
-      action: "payment_received.email",
-      device_id: link?.device_id ?? null,
-      params: { to: toEmail, loan_id: loanId, amount: evt.amount, reference: evt.reference, status: evt.status },
-      idempotency_key: emailKey,
-      state: "sent",
-    }).select("id").maybeSingle(),
-  );
-  if (!inserted) return;
 
   try {
     await sendMail(paymentReceivedMail({
@@ -319,17 +298,14 @@ async function fireBorrowerPaymentEmail(
       status: evt.status,
       paidAt: new Date().toISOString(),
     }));
-    await run(db().from("events").update({
-      state: "succeeded",
-      completed_at: new Date().toISOString(),
-    }).eq("id", inserted.id));
+    log("info", "malipo.payment_email_sent", {
+      enterprise_id: enterpriseId, loan_id: loanId, to: toEmail,
+      amount: evt.amount, reference: evt.reference, status: evt.status,
+    });
   } catch (e) {
-    const err = e as { message?: string };
-    await run(db().from("events").update({
-      state: "failed",
-      error_message: (err.message ?? String(e)).slice(0, 500),
-      completed_at: new Date().toISOString(),
-    }).eq("id", inserted.id)).catch(() => {});
+    log("warn", "malipo.payment_email_failed", {
+      enterprise_id: enterpriseId, loan_id: loanId, to: toEmail, error: String(e).slice(0, 200),
+    });
     throw e;
   }
 }

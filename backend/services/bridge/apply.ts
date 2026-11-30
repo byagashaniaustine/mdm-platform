@@ -30,6 +30,7 @@ import { db, run, runMaybe } from "../../lib/db.ts";
 import { log } from "../../lib/log.ts";
 import * as zoho from "../../zoho/api.ts";
 import { submitOperation } from "../events.ts";
+import { getAnnouncement } from "../lookup.ts";
 import { opsAlertMail, paymentReminderMail, type ReminderTier, sendMail } from "../mail.ts";
 import { syncGroupMembership } from "../sync.ts";
 import type { DeviceDecision } from "./reconcile.ts";
@@ -320,27 +321,47 @@ export async function applyOneDecision(
   o.moved = true;
   o.removedFrom = toRemove.map((g) => groupNames.get(g) ?? g);
 
-  // STEP G — Announcement to the specific device, and the matching payment-
-  // reminder email to the device's assigned user. Both share the tier filter
-  // (only due_2d / overdue_2d / locked have an announcementRowId); released
-  // sends only the email (settlement confirmation). Email is fire-and-forget —
-  // a Resend failure must not block the apply. Uses `baseKey`, not the
-  // attempt-scoped key, so the device is notified exactly once per tier
-  // transition even if apply retries (fix A kept these intentionally stable).
+  // STEP G — Announcement to the specific device + payment-reminder email to
+  // its assigned user. Both are fired DIRECTLY against Zoho / the mail provider;
+  // no events row, no announcement_targets row, no backlog entry. Product
+  // decision 2026-11-30: keep the Activity tab focused on group ops, let the
+  // fire-and-forget notifications live in logs only. Tradeoff: no automatic
+  // retry on provider blip and no "which sends went out" audit — the hourly
+  // reconcile that caused STEP G to run will fire again on the next tick and
+  // re-notify if it still thinks the tier needs settling (bounded by same_tier
+  // shortcut once Zoho catches up).
   if (tp.announcementRowId) {
-    await submitOperation({
-      enterpriseId,
-      category: "announcement",
-      action: "announcement.send",
-      announcementId: tp.announcementRowId,
-      deviceId: d.deviceId,
-      params: { group_ids: [], device_ids: [d.deviceId] },
-      idempotencyKey: `${baseKey}:ann`,
-    });
-    o.announcementSent = true;
+    try {
+      const ann = await getAnnouncement(enterpriseId, tp.announcementRowId);
+      if (ann.zoho_announcement_id) {
+        const dev = await runMaybe<{ zoho_device_id: number | null }>(
+          db().from("devices").select("zoho_device_id").eq("id", d.deviceId).eq("enterprise_id", enterpriseId).maybeSingle(),
+        );
+        if (dev?.zoho_device_id) {
+          await zoho.sendAnnouncementToDevices(enterpriseId, ann.zoho_announcement_id, [String(dev.zoho_device_id)]);
+          o.announcementSent = true;
+          log("info", "automation.announcement_sent", {
+            enterprise_id: enterpriseId, device_id: d.deviceId, tier: d.to,
+            announcement: ann.name, zoho_announcement_id: ann.zoho_announcement_id,
+          });
+        } else {
+          log("warn", "automation.announcement_skipped_no_zoho_device_id", {
+            enterprise_id: enterpriseId, device_id: d.deviceId, tier: d.to,
+          });
+        }
+      } else {
+        log("warn", "automation.announcement_skipped_not_published", {
+          enterprise_id: enterpriseId, device_id: d.deviceId, tier: d.to, announcement: ann.name,
+        });
+      }
+    } catch (e) {
+      log("warn", "automation.announcement_failed", {
+        enterprise_id: enterpriseId, device_id: d.deviceId, tier: d.to, error: String(e).slice(0, 200),
+      });
+    }
   }
   if (REMINDER_TIERS.has(d.to)) {
-    fireReminderEmail(enterpriseId, d.deviceId, d.to as ReminderTier, d.dpd, d.loanId, baseKey).catch((e) =>
+    fireReminderEmail(enterpriseId, d.deviceId, d.to as ReminderTier, d.dpd, d.loanId).catch((e) =>
       log("warn", "automation.reminder_email_failed", { enterprise_id: enterpriseId, device_id: d.deviceId, tier: d.to, error: String(e) })
     );
   }
@@ -400,23 +421,11 @@ async function fireReminderEmail(
   tier: ReminderTier,
   dpd: number,
   loanId: string,
-  dedupeKey: string,
 ): Promise<void> {
-  // Idempotency guard: one row per (loan, tier) in events already serialises
-  // the announcement; piggyback on it for the email by stamping a dedupe row
-  // in `events` with a distinct suffix. If the insert conflicts, somebody
-  // already emailed — skip.
-  const emailKey = `${dedupeKey}:email`;
-  const existing = await runMaybe<{ id: string }>(
-    db().from("events").select("id").eq("enterprise_id", enterpriseId).eq("idempotency_key", emailKey).maybeSingle(),
-  );
-  if (existing) return;
-
-  // Resolve the recipient. Prefer the debtor identity on loan_links (set by
-  // the LMS sim's register-debtor flow or by a Fineract integration that puts
-  // client email in the loan). Fall back to the device → mdm_user → email path
-  // when the loan has no client contact — covers the admin-managed inventory
-  // where every device has an owner on file.
+  // Log-only: no events row, no backlog entry. Resolve recipient (prefer the
+  // debtor on loan_links, fall back to the device's assigned mdm_user), send,
+  // log the outcome. Product decision 2026-11-30: a dropped email is less
+  // painful than UI clutter from every tier transition.
   const link = await runMaybe<{ due_on: string | null; client_email: string | null; client_name: string | null }>(
     db().from("loan_links").select("due_on, client_email, client_name").eq("enterprise_id", enterpriseId).eq("fineract_loan_id", loanId).eq("status", "active").maybeSingle(),
   );
@@ -427,14 +436,14 @@ async function fireReminderEmail(
       db().from("devices").select("assigned_user_id").eq("id", deviceId).eq("enterprise_id", enterpriseId).maybeSingle(),
     );
     if (!dev?.assigned_user_id) {
-      log("info", "automation.reminder_email_no_user", { enterprise_id: enterpriseId, device_id: deviceId, tier });
+      log("info", "automation.reminder_email_would_have_sent_no_user", { enterprise_id: enterpriseId, device_id: deviceId, tier });
       return;
     }
     const user = await runMaybe<{ email: string | null; user_name: string | null }>(
       db().from("mdm_users").select("email, user_name").eq("id", dev.assigned_user_id).maybeSingle(),
     );
     if (!user?.email) {
-      log("info", "automation.reminder_email_no_email", { enterprise_id: enterpriseId, device_id: deviceId, tier, user_id: dev.assigned_user_id });
+      log("info", "automation.reminder_email_would_have_sent_no_email", { enterprise_id: enterpriseId, device_id: deviceId, tier, user_id: dev.assigned_user_id });
       return;
     }
     toEmail = user.email;
@@ -443,32 +452,6 @@ async function fireReminderEmail(
   const enterprise = await runMaybe<{ name: string }>(
     db().from("enterprises").select("name").eq("id", enterpriseId).maybeSingle(),
   );
-
-  // Claim the slot with state='requested' — the unique (enterprise_id,
-  // idempotency_key) index makes a concurrent fire fail here and skip. On
-  // success we stamp 'succeeded'; on send failure we stamp 'failed' so the
-  // operator sees what happened in the events feed. We don't auto-retry
-  // payment reminders — a dropped email is less harmful than two.
-  // Insert at state='sent' (not 'requested') so the generic worker.claimDue
-  // loop — which looks for 'requested' events to dispatch via registered
-  // executors — can't race us and mark the row "No executor for
-  // payment_reminder.email". This event is inline-processed; the worker
-  // shouldn't touch it.
-  const inserted = await runMaybe<{ id: string }>(
-    db().from("events").insert({
-      enterprise_id: enterpriseId,
-      category: "announcement",
-      action: "payment_reminder.email",
-      device_id: deviceId,
-      params: { tier, dpd, to: toEmail },
-      idempotency_key: emailKey,
-      state: "sent",
-    }).select("id").maybeSingle(),
-  );
-  if (!inserted) {
-    log("info", "automation.reminder_email_concurrent", { enterprise_id: enterpriseId, device_id: deviceId, tier });
-    return;
-  }
 
   try {
     await sendMail(paymentReminderMail({
@@ -479,17 +462,13 @@ async function fireReminderEmail(
       dpd,
       dueOn: link?.due_on ?? null,
     }));
-    await run(db().from("events").update({
-      state: "succeeded",
-      completed_at: new Date().toISOString(),
-    }).eq("id", inserted.id));
+    log("info", "automation.reminder_email_sent", {
+      enterprise_id: enterpriseId, device_id: deviceId, tier, to: toEmail, dpd,
+    });
   } catch (e) {
-    const err = e as { code?: string; message?: string };
-    await run(db().from("events").update({
-      state: "failed",
-      error_message: (err.message ?? String(e)).slice(0, 500),
-      completed_at: new Date().toISOString(),
-    }).eq("id", inserted.id));
+    log("warn", "automation.reminder_email_failed", {
+      enterprise_id: enterpriseId, device_id: deviceId, tier, to: toEmail, error: String(e).slice(0, 200),
+    });
     throw e;
   }
 }
